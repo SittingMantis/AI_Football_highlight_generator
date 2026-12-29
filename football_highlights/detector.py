@@ -295,7 +295,8 @@ class OllamaBackend(VisionBackend):
             with TemporaryDirectory(prefix="football_goal_") as folder:
                 selected = _sample_goal_finish(source_video, clip, Path(folder))
                 if len(selected) >= 4:
-                    return self._review_goal_finish(clip, selected)
+                    reviewed = self._review_goal_finish(clip, selected)
+                    return _trim_center_transition(source_video, reviewed)
         if clip.source_event_count != 1:
             return clip
         lead = [frame for frame in frames if clip.start <= frame.timestamp < clip.end - 7]
@@ -525,6 +526,57 @@ def _trim_goal_finish(clip: Clip, frames: list[FrameSample], boundaries: object)
     earliest_end = max(clip.start, min(anchor, goal_time) + 0.35)
     end = min(clip.end, max(earliest_end, stop_time - 0.85))
     return clip.model_copy(update={"end": end})
+
+
+def _trim_center_transition(video: Path, clip: Clip) -> Clip:
+    """Detect the stationary midfield view even during a video dissolve."""
+    ffmpeg = find_ffmpeg()
+    goal = clip.first_goal_timestamp
+    if not ffmpeg or goal is None or not clip.score_after or clip.end <= goal + 0.6:
+        return clip
+    start = goal + 0.35
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-loglevel", "error", "-ss", f"{start:.3f}",
+             "-i", str(video), "-t", f"{min(clip.end - start + 0.65, 4):.3f}",
+             "-map", "0:v:0", "-vf", "fps=10:round=up,scale=320:180,format=gray",
+             "-f", "rawvideo", "pipe:1"],
+            check=True, capture_output=True, timeout=20, **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return clip
+    offset = _center_transition_offset(result.stdout)
+    if offset is None:
+        return clip
+    end = max(goal + 0.35, start + offset - 0.3)
+    return clip.model_copy(update={"end": min(clip.end, end)})
+
+
+def _center_transition_offset(frames: bytes) -> float | None:
+    width, height = 320, 180
+    frame_size = width * height
+    center_run = 0
+    before_center = False
+    for i in range(len(frames) // frame_size):
+        frame = memoryview(frames)[i * frame_size:(i + 1) * frame_size]
+        # A kickoff holds the bright halfway line almost vertically through
+        # the middle of the image. Require a switch and several stable frames.
+        has_line = any(
+            sum(
+                max(frame[y * width + x - 1:y * width + x + 2])
+                - max(frame[y * width + x - 4], frame[y * width + x + 4]) >= 12
+                for y in range(40, 145, 2)
+            ) >= 42
+            for x in range(156, 165)
+        )
+        if not has_line:
+            before_center = True
+            center_run = 0
+        elif before_center:
+            center_run += 1
+            if center_run == 4:
+                return (i - 3) / 10
+    return None
 
 
 def _trim_confirmed_boundaries(clip: Clip, frames: list[FrameSample], boundaries: object) -> Clip:

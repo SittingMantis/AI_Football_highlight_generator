@@ -417,3 +417,13 @@ def test_finish_review_cuts_merged_goal_at_first_interruption():
     result = _trim_goal_finish(clip, frames, {"goal": 5, "interruption": 9})
     assert (result.start, result.end, result.description) == (165, 177.15, "Gol de RBB")
     assert _trim_goal_finish(clip, frames, {"goal": None, "interruption": 9}) == clip
+
+
+def test_center_transition_rejects_a_transient_line():
+    from football_highlights.detector import _center_transition_offset
+
+    field = bytes([80]) * (320 * 180)
+    center = bytearray(field)
+    center[159::320] = bytes([200]) * 180
+    assert _center_transition_offset(field + bytes(center) + field * 4) is None
+    assert _center_transition_offset(field * 3 + bytes(center) * 4) == 0.3
