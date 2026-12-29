@@ -427,3 +427,15 @@ def test_center_transition_rejects_a_transient_line():
     center[159::320] = bytes([200]) * 180
     assert _center_transition_offset(field + bytes(center) + field * 4) is None
     assert _center_transition_offset(field * 3 + bytes(center) * 4) == 0.3
+
+
+def test_center_cut_preserves_goal_outcome_without_reinstating_an_early_pause():
+    from football_highlights.detector import _apply_center_cut
+    from football_highlights.models import Clip
+
+    original = Clip(start=408, end=422.5, event_type="goal", importance=5,
+                    description="Gol de PAR", first_goal_timestamp=421)
+    reviewed = original.model_copy(update={"end": 421.65})
+    assert _apply_center_cut(original, reviewed, 422.8).end == 422.4
+    early_pause = reviewed.model_copy(update={"end": 421.4})
+    assert _apply_center_cut(original, early_pause, 422.8) == early_pause

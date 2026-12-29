@@ -296,7 +296,7 @@ class OllamaBackend(VisionBackend):
                 selected = _sample_goal_finish(source_video, clip, Path(folder))
                 if len(selected) >= 4:
                     reviewed = self._review_goal_finish(clip, selected)
-                    return _trim_center_transition(source_video, reviewed)
+                    return _trim_center_transition(source_video, clip, reviewed)
         if clip.source_event_count != 1:
             return clip
         lead = [frame for frame in frames if clip.start <= frame.timestamp < clip.end - 7]
@@ -528,28 +528,37 @@ def _trim_goal_finish(clip: Clip, frames: list[FrameSample], boundaries: object)
     return clip.model_copy(update={"end": end})
 
 
-def _trim_center_transition(video: Path, clip: Clip) -> Clip:
+def _trim_center_transition(video: Path, clip: Clip, reviewed: Clip) -> Clip:
     """Detect the stationary midfield view even during a video dissolve."""
     ffmpeg = find_ffmpeg()
     goal = clip.first_goal_timestamp
     if not ffmpeg or goal is None or not clip.score_after or clip.end <= goal + 0.6:
-        return clip
+        return reviewed
     start = goal + 0.35
     try:
         result = subprocess.run(
             [ffmpeg, "-nostdin", "-loglevel", "error", "-ss", f"{start:.3f}",
-             "-i", str(video), "-t", f"{min(clip.end - start + 0.65, 4):.3f}",
+             "-i", str(video), "-t", f"{min(clip.end - start + 1.05, 4):.3f}",
              "-map", "0:v:0", "-vf", "fps=10:round=up,scale=320:180,format=gray",
              "-f", "rawvideo", "pipe:1"],
             check=True, capture_output=True, timeout=20, **hidden_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
-        return clip
+        return reviewed
     offset = _center_transition_offset(result.stdout)
     if offset is None:
-        return clip
-    end = max(goal + 0.35, start + offset - 0.3)
-    return clip.model_copy(update={"end": min(clip.end, end)})
+        return reviewed
+    return _apply_center_cut(clip, reviewed, start + offset)
+
+
+def _apply_center_cut(clip: Clip, reviewed: Clip, center_at: float) -> Clip:
+    if clip.first_goal_timestamp is None:
+        return reviewed
+    end = round(min(clip.end, max(clip.first_goal_timestamp + 0.35, center_at - 0.4)), 3)
+    if reviewed.end < end - 0.95:
+        # A clearly earlier interruption can be a pause or the start of a replay.
+        return reviewed
+    return reviewed.model_copy(update={"end": end})
 
 
 def _center_transition_offset(frames: bytes) -> float | None:
