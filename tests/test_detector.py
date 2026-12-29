@@ -244,6 +244,45 @@ def test_confirmed_goal_and_overlap(monkeypatch):
     assert (clips[0].start, clips[0].end) == (24, 38.5)
 
 
+def test_score_change_in_overlap_is_confirmed_beyond_batch_edges(monkeypatch):
+    from football_highlights.curation import curate
+
+    backend = OllamaBackend("http://localhost", "local")
+
+    def score(timestamp):
+        return {"PAL": 0, "M10": 1 if timestamp < 251 else 2}
+
+    monkeypatch.setattr(backend, "_read_scores", lambda video, a, b: (score(a), score(b)))
+    goals = [
+        backend._check_score_change(FrameBatch(start=start, end=start + 11, frames=[]), None)
+        for start in (240, 250)
+    ]
+    assert all(goal is not None and goal.teams == ["M10"] for goal in goals)
+    clip, = curate(goals)
+    assert (clip.start, clip.end) == (235, 249.5)
+
+
+def test_score_briefly_visible_before_halftime_is_recovered(monkeypatch):
+    backend = OllamaBackend("http://localhost", "local")
+    readings = {
+        266: {"PAL": 2, "PAR": 4}, 267: {"PAL": 2, "PAR": 4},
+        269: {"PAL": 2, "PAR": 4}, 270: {"PAL": 2, "PAR": 4},
+        271: {"PAL": 2, "PAR": 4}, 272: {"PAL": 3, "PAR": 4},
+        273: {"PAL": 3, "PAR": 4},
+    }
+
+    def read(video, first, last):
+        if first not in readings or last not in readings:
+            return None
+        return readings[first], readings[last]
+
+    monkeypatch.setattr(backend, "_read_scores", read)
+    batch = FrameBatch(start=270, end=281, frames=[])
+    goal = backend._check_score_change(batch, None, recover_hidden_score=True)
+    assert goal is not None
+    assert (goal.timestamp, goal.action_end, goal.score_after) == (269, 270.5, {"PAL": 3, "PAR": 4})
+
+
 def test_scoreboard_hidden_during_celebration_preserves_goal(monkeypatch):
     backend = OllamaBackend("http://localhost", "local")
     before = {"PAL": 1, "LOS": 0}
@@ -294,10 +333,10 @@ def test_unconfirmed_score_ignored(monkeypatch, after):
     backend = OllamaBackend("http://localhost", "local")
     monkeypatch.setattr("football_highlights.detector._scoreboard_crops", lambda *args: ["a", "b"])
     before = {"PAL": 0, "LOS": 2}
-    readings = iter([after, before])
+    readings = iter([after])
 
     def handler(request):
-        result = {"before": before, "after": next(readings)}
+        result = {"before": before, "after": next(readings, before)}
         return httpx.Response(200, json={"response": json.dumps(result)})
 
     backend._client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -342,3 +381,39 @@ def test_edge_goal_uses_extended_score_window(tmp_path, monkeypatch):
     assert len(events) == 1
     assert events[0].teams == ["LOS"]
     assert events[0].timestamp == 318
+
+
+def test_score_reader_preserves_alphanumeric_team_codes(monkeypatch):
+    backend = OllamaBackend("http://localhost", "local")
+    monkeypatch.setattr("football_highlights.detector._scoreboard_crops", lambda *args: ["a", "b"])
+    before, after = {"PAL": 0, "M10": 1}, {"PAL": 0, "M10": 2}
+    backend._client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "response": json.dumps({"before": before, "after": after}),
+        })
+    ))
+    assert backend._read_scores(None, 0, 10) == (before, after)
+
+
+def test_boundary_review_requires_visible_goal_before_restart():
+    from football_highlights.detector import _trim_confirmed_boundaries
+    from football_highlights.models import Clip
+
+    clip = Clip(start=100, end=114, event_type="goal", importance=5, description="Gol")
+    frames = [FrameSample(timestamp=t) for t in (100, 103, 105, 108, 110, 111, 112, 113, 114)]
+    revised = _trim_confirmed_boundaries(clip, frames, {"buildup": 3, "goal": 6, "restart": 8})
+    assert (revised.start, revised.end) == (103, 112)
+    assert _trim_confirmed_boundaries(clip, frames, {"buildup": 3, "goal": None, "restart": 8}) == clip
+    assert _trim_confirmed_boundaries(clip, frames, {"goal": 9, "restart": 8}) == clip
+
+
+def test_finish_review_cuts_merged_goal_at_first_interruption():
+    from football_highlights.detector import _trim_goal_finish
+    from football_highlights.models import Clip
+
+    clip = Clip(start=165, end=193.5, event_type="goal", importance=5,
+                description="Gol de RBB", source_event_count=2, first_goal_timestamp=176)
+    frames = [FrameSample(timestamp=174 + i / 2) for i in range(12)]
+    result = _trim_goal_finish(clip, frames, {"goal": 5, "interruption": 9})
+    assert (result.start, result.end, result.description) == (165, 177.15, "Gol de RBB")
+    assert _trim_goal_finish(clip, frames, {"goal": None, "interruption": 9}) == clip

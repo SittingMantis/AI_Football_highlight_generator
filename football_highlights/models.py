@@ -40,6 +40,7 @@ class Event(BaseModel):
     description: str = Field(..., min_length=1, max_length=500)
     players: list[str] = Field(default_factory=list)
     teams: list[str] = Field(default_factory=list)
+    score_after: dict[str, int] | None = None
 
     @field_validator("description")
     @classmethod
@@ -59,6 +60,8 @@ class Clip(BaseModel):
     importance: int = Field(..., ge=1, le=5)
     description: str
     source_event_count: int = 1
+    first_goal_timestamp: float | None = None
+    score_after: dict[str, int] | None = None
 
     @property
     def duration(self) -> float:

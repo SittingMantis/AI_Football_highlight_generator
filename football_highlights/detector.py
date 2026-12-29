@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
 
 from .config import Backend, Settings
 from .media_tools import find_ffmpeg, hidden_subprocess_kwargs
-from .models import Event, EventType, FrameBatch
+from .models import Clip, Event, EventType, FrameBatch, FrameSample
 from .prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
 
 
@@ -260,12 +262,15 @@ class OllamaBackend(VisionBackend):
         text = data.get("response", "")
         events = _parse_events_json(text, batch)
         if source_video:
-            recovered = self._check_score_change(batch, Path(source_video))
             edge_goals = [
                 event for event in events
                 if event.event_type == EventType.GOAL
                 and (event.timestamp - batch.start <= 2 or batch.end - event.timestamp <= 2)
             ]
+            recovered = self._check_score_change(
+                batch, Path(source_video), confirm_across_boundary=not edge_goals,
+                recover_hidden_score=True,
+            )
             if recovered is None and edge_goals:
                 extended = batch.model_copy(update={
                     "start": max(0.0, batch.start - 5),
@@ -280,6 +285,82 @@ class OllamaBackend(VisionBackend):
                 events.append(recovered)
         return events
 
+    def refine_goal_clip(
+        self, clip: Clip, frames: list[FrameSample], source_video: Path | None = None,
+    ) -> Clip:
+        """Review one curated goal without changing the set of detected events."""
+        if clip.event_type != EventType.GOAL:
+            return clip
+        if source_video is not None and clip.first_goal_timestamp is not None:
+            with TemporaryDirectory(prefix="football_goal_") as folder:
+                selected = _sample_goal_finish(source_video, clip, Path(folder))
+                if len(selected) >= 4:
+                    return self._review_goal_finish(clip, selected)
+        if clip.source_event_count != 1:
+            return clip
+        lead = [frame for frame in frames if clip.start <= frame.timestamp < clip.end - 7]
+        tail = [frame for frame in frames if clip.end - 7 <= frame.timestamp <= clip.end + 1]
+        # Preserve early build-up context and reserve most images for the outcome.
+        if len(lead) > 3:
+            lead = [lead[0], lead[len(lead) // 2], lead[-1]]
+        if len(tail) > 9:
+            tail = [tail[round(i * (len(tail) - 1) / 8)] for i in range(9)]
+        selected = lead + tail
+        if len(selected) < 4:
+            return clip
+        try:
+            images = [_image_to_b64_and_media_type(frame.path)[0] for frame in selected]
+            result = self._client.post(f"{self._base_url}/api/generate", json={
+                "model": self._model, "images": images, "format": "json", "stream": False,
+                "options": {"temperature": 0, "num_ctx": self._num_ctx, "num_predict": 180},
+                "prompt": (
+                    "Review the boundaries of one EA FC goal in these chronological frames. "
+                    "Return JSON with keys buildup, goal and restart. Values are 1-based "
+                    "image numbers or null. Use null if unsure. buildup is the first visible "
+                    "pass, carry or recovery in the scoring team's continuous attack. "
+                    "Use null if the attack is already underway in the first image. "
+                    "goal is a frame visibly showing the scored goal or its immediate reaction "
+                    "at the goalmouth. restart is the first frame showing a transition to "
+                    "players lined up at the center circle to restart after that goal. "
+                    "Midfield play during the attack does not count as a restart. "
+                    "Only report restart if the goal is visible earlier in the sequence. "
+                    "Do not infer a goal or timing from a scoreboard number alone."
+                ),
+            })
+            result.raise_for_status()
+            boundaries = json.loads(result.json()["response"])
+        except (DetectorError, OSError, httpx.HTTPError, KeyError, TypeError, ValueError):
+            return clip
+        return _trim_confirmed_boundaries(clip, selected, boundaries)
+
+    def _review_goal_finish(self, clip: Clip, frames: list[FrameSample]) -> Clip:
+        try:
+            result = self._client.post(f"{self._base_url}/api/generate", json={
+                "model": self._model,
+                "images": [_image_to_b64_and_media_type(frame.path)[0] for frame in frames],
+                "format": "json", "stream": False,
+                "options": {"temperature": 0, "num_ctx": self._num_ctx, "num_predict": 180},
+                "prompt": (
+                    "These are consecutive frames around a goal in an EA SPORTS FC match, "
+                    "ordered oldest first at half-second intervals. Identify the FIRST "
+                    "live scoring shot, before any replay. Return JSON with keys goal "
+                    "and interruption, using 1-based IMAGE NUMBERS or null. goal is the "
+                    "first image with the ball in the goal or an unmistakable immediate "
+                    "reaction on the pitch. interruption is the FIRST image after the "
+                    "goal with a pause menu, replay wipe or replay camera, or a switch "
+                    "or crossfade back to the center circle for kickoff. A half-visible "
+                    "center circle superimposed on the goalmouth already counts. "
+                    "An on-pitch reaction with the live broadcast camera unchanged is "
+                    "not an interruption. If no interruption is visible, use null. "
+                    "Return only the JSON."
+                ),
+            })
+            result.raise_for_status()
+            boundaries = json.loads(result.json()["response"])
+        except (DetectorError, OSError, httpx.HTTPError, KeyError, TypeError, ValueError):
+            return clip
+        return _trim_goal_finish(clip, frames, boundaries)
+
     def _read_scores(self, video: Path, first: float, last: float) -> tuple[dict, dict] | None:
         images = _scoreboard_crops(video, first, last)
         if len(images) != 2:
@@ -288,7 +369,8 @@ class OllamaBackend(VisionBackend):
             "model": self._model, "images": images,
             "prompt": (
                 "Read the two football scoreboards in order. For each image return a JSON "
-                "object mapping both three-letter team codes to their integer goals. Ignore "
+                "object mapping both three-character team codes to their integer goals. "
+                "Preserve digits in team codes, for example M10. Ignore "
                 "the match clock. Return a JSON object with keys before and after. Use null "
                 "if unreadable."
             ),
@@ -305,18 +387,27 @@ class OllamaBackend(VisionBackend):
         for score in (before, after):
             if not isinstance(score, dict) or len(score) != 2 or "PAL" not in score:
                 return None
-            if any(not re.fullmatch("[A-Z]{3}", team) or type(n) is not int
+            if any(not re.fullmatch(r"(?=[A-Z0-9]*[A-Z])[A-Z0-9]{3}", team)
+                   or type(n) is not int
                    or not 0 <= n <= 99 for team, n in score.items()):
                 return None
         if before.keys() != after.keys():
             return None
         return before, after
 
-    def _check_score_change(self, batch: FrameBatch, video: Path) -> Event | None:
+    def _check_score_change(
+        self, batch: FrameBatch, video: Path, *, confirm_across_boundary: bool = True,
+        recover_hidden_score: bool = False,
+    ) -> Event | None:
         if not 3 <= batch.duration <= 30:
             return None
         start, end = batch.start, batch.end
         pair = self._read_scores(video, start, end)
+        if pair is None and recover_hidden_score and start >= 4 and batch.duration >= 7:
+            # The HUD can disappear near the end of a batch. Sample the
+            # overlap at a phase that straddles the boundary instead.
+            start, end = start - 4, start + 3
+            pair = self._read_scores(video, start, end)
         if not pair:
             return None
         before, after = pair
@@ -332,6 +423,15 @@ class OllamaBackend(VisionBackend):
         if confirmation is None and hi - lo >= 3:
             lo, hi = lo + 1, hi - 1
             confirmation = self._read_scores(video, lo, hi)
+        # A change in the overlap can leave the inner samples on the same
+        # score. Confirm the missing side beyond the corresponding edge.
+        if confirm_across_boundary:
+            if confirmation == (before, before):
+                hi = end + 1
+                confirmation = self._read_scores(video, lo, hi)
+            elif confirmation == (after, after) and start >= 1:
+                lo = start - 1
+                confirmation = self._read_scores(video, lo, hi)
         if confirmation != pair:
             return None
         while hi - lo > 1:
@@ -361,6 +461,7 @@ class OllamaBackend(VisionBackend):
                 return Event(
                     timestamp=finish, action_start=max(0.0, lo - 5),
                     action_end=action_end, event_type=EventType.GOAL, importance=5,
+                    score_after=after,
                     teams=[scoring_team], description=(
                         f"Gol de {scoring_team} según el marcador "
                         f"(PAL {after['PAL']}-{after[rival]} {rival})."
@@ -374,6 +475,7 @@ class OllamaBackend(VisionBackend):
         return Event(
             timestamp=finish, action_start=max(0.0, finish - 5),
             action_end=finish + 1.5, event_type=EventType.GOAL, importance=5,
+            score_after=after,
             teams=[scoring_team], description=(
                 f"Gol de {scoring_team} según el marcador (PAL {after['PAL']}-{after[rival]} {rival})."
             ),
@@ -383,6 +485,71 @@ class OllamaBackend(VisionBackend):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _sample_goal_finish(video: Path, clip: Clip, directory: Path) -> list[FrameSample]:
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or clip.first_goal_timestamp is None:
+        return []
+    start = max(clip.start, math.floor(clip.first_goal_timestamp * 2) / 2 - 2)
+    pattern = directory / "frame_%02d.jpg"
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-nostdin", "-loglevel", "error", "-ss", str(start),
+             "-i", str(video), "-map", "0:v:0",
+             "-vf", "fps=2:round=up,scale='min(480,iw)':-2",
+             "-frames:v", "12", "-q:v", "3", str(pattern)],
+            check=True, capture_output=True, timeout=30, **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [
+        FrameSample(timestamp=start + offset / 2, path=str(path))
+        for offset, path in enumerate(sorted(directory.glob("frame_*.jpg")))
+    ]
+
+
+def _trim_goal_finish(clip: Clip, frames: list[FrameSample], boundaries: object) -> Clip:
+    if not isinstance(boundaries, dict):
+        return clip
+    goal = boundaries.get("goal")
+    stop = boundaries.get("interruption")
+    if type(goal) is not int or type(stop) is not int or not 1 <= goal < stop <= len(frames):
+        return clip
+    goal_time = frames[goal - 1].timestamp
+    stop_time = frames[stop - 1].timestamp
+    if not clip.start <= goal_time < clip.end:
+        return clip
+    # The model can name the first clear restart view halfway through a
+    # dissolve. Allow for one sample of delay as well as that dissolve.
+    anchor = clip.first_goal_timestamp if clip.first_goal_timestamp is not None else goal_time
+    earliest_end = max(clip.start, min(anchor, goal_time) + 0.35)
+    end = min(clip.end, max(earliest_end, stop_time - 0.85))
+    return clip.model_copy(update={"end": end})
+
+
+def _trim_confirmed_boundaries(clip: Clip, frames: list[FrameSample], boundaries: object) -> Clip:
+    if not isinstance(boundaries, dict):
+        return clip
+
+    def index(key: str) -> int | None:
+        value = boundaries.get(key)
+        if type(value) is int and 1 <= value <= len(frames):
+            return value - 1
+        return None
+
+    goal = index("goal")
+    if goal is None or not clip.end - 6 <= frames[goal].timestamp <= clip.end:
+        return clip
+    start, end = clip.start, clip.end
+    buildup, restart = index("buildup"), index("restart")
+    if buildup is not None and 0 < buildup < goal:
+        start = max(start, min(start + 5.0, frames[buildup].timestamp - 2.0))
+    if restart is not None and restart >= goal + 2:
+        # Keep the last observed frame before the camera moves to midfield.
+        end = min(end, frames[restart - 1].timestamp)
+    if end - start < 4:
+        return clip
+    return clip.model_copy(update={"start": start, "end": end})
 
 
 def _image_to_b64_and_media_type(path: str | None) -> tuple[str, str]:

@@ -28,6 +28,7 @@ def dedupe_overlapping(
                 i for i, previous in enumerate(kept)
                 if previous.event_type == ev.event_type
                 and abs(ev.timestamp - previous.timestamp) < min_gap_seconds
+                and not (previous.score_after and ev.score_after and previous.score_after != ev.score_after)
             ),
             None,
         )
@@ -35,6 +36,10 @@ def dedupe_overlapping(
             kept.append(ev)
         elif ev.importance > kept[duplicate_index].importance:
             kept[duplicate_index] = ev
+        elif ev.score_after and not kept[duplicate_index].score_after:
+            kept[duplicate_index] = kept[duplicate_index].model_copy(update={
+                "score_after": ev.score_after, "teams": ev.teams, "description": ev.description,
+            })
     return sorted(kept, key=lambda e: e.timestamp)
 
 
@@ -70,6 +75,8 @@ def expand_to_clips(
                 importance=ev.importance,
                 description=ev.description,
                 source_event_count=1,
+                first_goal_timestamp=ev.timestamp if ev.event_type == EventType.GOAL else None,
+                score_after=ev.score_after,
             )
         )
     return clips
@@ -86,16 +93,30 @@ def merge_close_clips(clips: list[Clip], max_gap: float = 3.0) -> list[Clip]:
     merged: list[Clip] = [sorted_clips[0].model_copy(deep=True)]
     for clip in sorted_clips[1:]:
         last = merged[-1]
-        if clip.start - last.end <= max_gap:
+        distinct_goals = (
+            last.score_after and clip.score_after and last.score_after != clip.score_after
+        )
+        if clip.start - last.end <= max_gap and not distinct_goals:
             last.end = max(last.end, clip.end)
             last.importance = max(last.importance, clip.importance)
             last.source_event_count += 1
+            if clip.score_after and not last.score_after:
+                last.score_after = clip.score_after
+                last.description = clip.description
+            if clip.first_goal_timestamp is not None:
+                previous = last.first_goal_timestamp
+                last.first_goal_timestamp = (
+                    clip.first_goal_timestamp if previous is None else min(previous, clip.first_goal_timestamp)
+                )
             if clip.event_type.value != last.event_type.value and clip.importance >= last.importance:
                 # Capture the more interesting event type
                 last.event_type = clip.event_type
                 last.description = clip.description
         else:
-            merged.append(clip.model_copy(deep=True))
+            next_clip = clip.model_copy(deep=True)
+            if distinct_goals and clip.first_goal_timestamp is not None and clip.start < last.end:
+                next_clip.start = max(clip.start, min(last.end, clip.first_goal_timestamp))
+            merged.append(next_clip)
     return merged
 
 

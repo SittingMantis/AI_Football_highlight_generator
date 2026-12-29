@@ -458,14 +458,22 @@ class HighlightsApp:
                 if self._cancel_requested.is_set():
                     raise AnalysisCancelledError("Analysis cancelled by user.")
 
-            events = [event for event in events if event.event_type == EventType.GOAL]
-            clips = curate(
-                events,
-                min_importance=self.settings.min_importance,
-                padding_before=self.settings.padding_before,
-                padding_after=self.settings.padding_after,
-                video_duration=duration,
-            )
+                events = [event for event in events if event.event_type == EventType.GOAL]
+                clips = curate(
+                    events,
+                    min_importance=self.settings.min_importance,
+                    padding_before=self.settings.padding_before,
+                    padding_after=self.settings.padding_after,
+                    video_duration=duration,
+                )
+                if isinstance(backend, OllamaBackend):
+                    for index, clip in enumerate(clips):
+                        if self._cancel_requested.is_set():
+                            raise AnalysisCancelledError("Analysis cancelled by user.")
+                        self._messages.put(("status", f"Revisando los límites del gol {index + 1} de {len(clips)}…"))
+                        clips[index] = backend.refine_goal_clip(clip, frames, video)
+                    if self._cancel_requested.is_set():
+                        raise AnalysisCancelledError("Analysis cancelled by user.")
             self._messages.put(("analysis_done", (video, events, clips)))
         except AnalysisCancelledError:
             self._messages.put(("analysis_cancelled", None))

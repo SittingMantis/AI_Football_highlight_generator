@@ -57,6 +57,22 @@ def test_dedupe_keeps_far_apart_events() -> None:
     assert len(out) == 2
 
 
+def test_curate_keeps_distinct_confirmed_goals_and_replay_attribution() -> None:
+    live = _ev(176, EventType.GOAL, 5, "Gol visual atribuido incorrectamente")
+    replay = _ev(192, EventType.GOAL, 5, "Gol de RBB").model_copy(update={
+        "action_start": 187,
+        "score_after": {"PAL": 3, "RBB": 2},
+    })
+    next_goal = _ev(200, EventType.GOAL, 5, "Gol de PAL").model_copy(update={
+        "score_after": {"PAL": 4, "RBB": 2},
+    })
+    first, second = curate([live, replay, next_goal])
+    assert first.description == "Gol de RBB"
+    assert first.first_goal_timestamp == 176
+    assert second.description == "Gol de PAL"
+    assert second.start >= first.end
+
+
 def test_expand_to_clips_adds_lead_in_and_caps_post_event_context() -> None:
     event = Event(
         timestamp=60,
